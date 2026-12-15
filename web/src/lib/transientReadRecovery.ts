@@ -23,7 +23,8 @@ function failureWaitMs(error: unknown): number {
 /** A read the pass may send again. */
 interface FailedRead {
   failedAt: number;
-  readyAt: number;
+  // Read when used: another fetch may fail the read again while a pass awaits.
+  readyAt: () => number;
   stillFailed: () => boolean;
   reread: () => Promise<unknown>;
   failedAgain: (error: unknown) => void;
@@ -46,9 +47,10 @@ const registrationListeners = new Set<() => void>();
  */
 export function recoverTransientRead(error: unknown, reread: () => Promise<unknown>): () => void {
   if (!isTransientRequestError(error)) return () => {};
+  const readyTime = Date.now() + failureWaitMs(error);
   const read: FailedRead = {
     failedAt: Date.now(),
-    readyAt: Date.now() + failureWaitMs(error),
+    readyAt: () => readyTime,
     stillFailed: () => registeredReads.has(read),
     reread,
     // Its owner registers the new failure.
@@ -108,7 +110,7 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
   };
   const queryRead = (query: Query): FailedRead => ({
     failedAt: query.state.errorUpdatedAt,
-    readyAt: readyAt.get(query) ?? 0,
+    readyAt: () => readyAt.get(query) ?? 0,
     stillFailed: () => gaveUp(query),
     // The failed fetch's own meta: a list whose next page failed reads that page
     // again, one request, rather than every page it has.
@@ -135,7 +137,7 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
     if (stopped || running || timer !== undefined) return;
     const reads = failedReads();
     if (reads.length === 0) return;
-    const firstReady = Math.min(...reads.map((read) => read.readyAt));
+    const firstReady = Math.min(...reads.map((read) => read.readyAt()));
     const floorMs = paced ? queryRetryDelay(QUERY_READ_BUDGET_RETRIES, null) : rateLimitWaitMs();
     const wait = Math.max(floorMs, firstReady - Date.now(), MIN_PASS_GAP_MS);
     timer = setTimeout(() => {
@@ -162,7 +164,7 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
           }
           // While an earlier read was re-read, this one may have recovered or left;
           // or its Retry-After hasn't passed yet.
-          if (!read.stillFailed() || read.readyAt > Date.now()) continue;
+          if (!read.stillFailed() || read.readyAt() > Date.now()) continue;
           try {
             // Sequential by design: stop at the first read that fails again.
             // eslint-disable-next-line no-await-in-loop

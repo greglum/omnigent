@@ -368,16 +368,23 @@ describe("startTransientReadRecovery", () => {
     withdraw();
   });
 
-  it("doesn't take a handed-over read that failed for good, or any with the flag off", async () => {
+  it("doesn't take a handed-over read that failed for good", async () => {
     const notFound = vi.fn(async () => {});
-    const withdrawNotFound = recoverTransientRead(new ApiError("gone", 404, null), notFound);
-    flag.on = false;
-    const offRead = vi.fn(async () => {});
-    const withdrawOff = recoverTransientRead(new Error("502 Bad Gateway"), offRead);
+    const withdraw = recoverTransientRead(new ApiError("gone", 404, null), notFound);
     await settle(3 * PASS_MS);
     expect(notFound).not.toHaveBeenCalled();
-    expect(offRead).not.toHaveBeenCalled();
-    withdrawNotFound();
-    withdrawOff();
+    withdraw();
+  });
+
+  it("sends a handed-over read only once the flag is on", async () => {
+    flag.on = false;
+    const reread = vi.fn(async () => {});
+    const withdraw = recoverTransientRead(new Error("502 Bad Gateway"), reread);
+    await settle(3 * PASS_MS);
+    expect(reread).not.toHaveBeenCalled();
+    flag.on = true;
+    await settle(PASS_MS);
+    expect(reread).toHaveBeenCalledTimes(1);
+    withdraw();
   });
 });
