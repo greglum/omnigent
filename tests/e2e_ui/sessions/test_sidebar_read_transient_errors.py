@@ -1,14 +1,6 @@
-"""E2E: the sidebar's next page and session search come back by themselves after a 502 outage.
+"""E2E: the sidebar's next page and session search recover by themselves after a 502 outage.
 
-The sidebar reads its first page on a timer, but nothing re-reads a next page
-(``GET /v1/sessions?after=``) or a search (``GET /v1/sessions?search_query=``)
-that gave up. A gateway that answers those reads with 502 for longer than their
-quick retries last leaves "Some sessions could not be loaded." in the sidebar,
-or "Couldn't load sessions." in the search palette, until someone clicks Retry.
-Once the gateway answers again, both should load without a click.
-
-The server runs with ``serving_capacity`` on, which ``transient_read_retries``
-(riding out gateway errors) follows; a server without that flag ignores it.
+The server runs with ``serving_capacity`` on, which ``transient_read_retries`` follows.
 """
 
 from __future__ import annotations
@@ -110,12 +102,13 @@ def _session_links(page: Page) -> Locator:
     return page.get_by_role("link", name=re.compile(r"^Paged session "))
 
 
-def _ride_out(page: Page, gateway: _Gateway) -> float:
-    """Wait for the outage to end and lift it; returns when it was lifted."""
+def _ride_out(page: Page, gateway: _Gateway, error: Locator) -> float:
+    """Wait out the outage, check the page shows *error*, then lift it; returns when."""
     _wait_until(page, lambda: bool(gateway.failed), timeout_s=60)
     assert gateway.failed, "the read was never made"
     started = gateway.failed[0]
     _wait_until(page, lambda: time.monotonic() - started >= _OUTAGE_S, timeout_s=_OUTAGE_S + 5)
+    expect(error).to_be_visible()
     gateway.failing = False
     return time.monotonic()
 
@@ -152,8 +145,7 @@ def test_sidebar_next_page_recovers_by_itself_after_a_502_outage(
         sidebar.hover()
         page.mouse.wheel(0, 4000)
         page.wait_for_timeout(300)
-    lifted = _ride_out(page, gateway)
-    expect(page.get_by_text(_PAGE_ERROR)).to_be_visible()
+    lifted = _ride_out(page, gateway, page.get_by_text(_PAGE_ERROR))
 
     try:
         # Every session is listed: the second page loaded.
@@ -180,8 +172,7 @@ def test_session_search_recovers_by_itself_after_a_502_outage(
     page.get_by_role("button", name="Search", exact=True).click()
     dialog = page.get_by_role("dialog")
     page.get_by_test_id("command-palette-input").fill(needle.split(" ")[-1])
-    lifted = _ride_out(page, gateway)
-    expect(dialog.get_by_text(_SEARCH_ERROR)).to_be_visible()
+    lifted = _ride_out(page, gateway, dialog.get_by_text(_SEARCH_ERROR))
 
     try:
         expect(dialog.get_by_text(needle)).to_be_visible(timeout=_RECOVERS_WITHIN_S * 1_000)

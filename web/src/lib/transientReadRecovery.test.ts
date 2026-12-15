@@ -317,6 +317,21 @@ describe("startTransientReadRecovery", () => {
     expect(client.getQueryData(["search"])).toBe("data");
   });
 
+  it("leaves a search that timed out on the client to its own Retry", async () => {
+    const read = onScreen(
+      "search",
+      async () => {
+        throw new DOMException("The operation timed out.", "TimeoutError");
+      },
+      narrowSharedRetry((error) => error instanceof DOMException && error.name === "TimeoutError"),
+    );
+    await settle(GIVE_UP_MS);
+    expect(read).toHaveBeenCalledTimes(1);
+    await settle(3 * PASS_MS);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(client.getQueryState(["search"])?.status).toBe("error");
+  });
+
   it("reads again only the next page of a list whose next page gave up", async () => {
     let up = true;
     const queryFn = vi.fn(async ({ pageParam }: { pageParam: number }) => {
