@@ -4,13 +4,62 @@ import { transientReadRetriesEnabled } from "@/lib/capabilities";
 import {
   isTransientRequestError,
   QUERY_READ_BUDGET_RETRIES,
+  followsSharedRetry,
   queryRetryDelay,
-  shouldRetryQuery,
 } from "@/lib/queryRetry";
 import { rateLimitWaitMs } from "@/lib/throttleWindow";
 
 // Shortest gap between passes, so reads that come due together share one.
 const MIN_PASS_GAP_MS = 1_000;
+
+// How long a read that just failed waits: the budget's capped backoff, or its
+// Retry-After when longer.
+function failureWaitMs(error: unknown): number {
+  const hinted = error instanceof ApiError && error.retryAfterMs !== null;
+  const hintMs = hinted ? queryRetryDelay(QUERY_READ_BUDGET_RETRIES, error) : 0;
+  return Math.max(queryRetryDelay(QUERY_READ_BUDGET_RETRIES, null), hintMs);
+}
+
+/** A read the pass may send again. */
+interface FailedRead {
+  failedAt: number;
+  readyAt: number;
+  stillFailed: () => boolean;
+  reread: () => Promise<unknown>;
+  failedAgain: (error: unknown) => void;
+}
+
+// Reads outside the query cache that gave up on a transient failure.
+const registeredReads = new Set<FailedRead>();
+const registrationListeners = new Set<() => void>();
+
+/**
+ * Hand the recovery pass a read that isn't a query, such as the sidebar's next
+ * page, which failed with `error`. When that's a transient failure, the pass
+ * sends `reread` with the queries' re-reads, in failure order and on the same
+ * schedule, until the returned function is called; call it once the read has
+ * loaded, failed again (and register the new failure), or left the screen.
+ *
+ * @param error - The read's failure.
+ * @param reread - Sends the read again; rejects when it fails.
+ * @returns Stop re-reading it.
+ */
+export function recoverTransientRead(error: unknown, reread: () => Promise<unknown>): () => void {
+  if (!isTransientRequestError(error)) return () => {};
+  const read: FailedRead = {
+    failedAt: Date.now(),
+    readyAt: Date.now() + failureWaitMs(error),
+    stillFailed: () => registeredReads.has(read),
+    reread,
+    // Its owner registers the new failure.
+    failedAgain: () => {},
+  };
+  registeredReads.add(read);
+  for (const listener of registrationListeners) listener();
+  return () => {
+    registeredReads.delete(read);
+  };
+}
 
 /**
  * Load again, by themselves, the reads on screen that gave up on a transient
@@ -27,6 +76,9 @@ const MIN_PASS_GAP_MS = 1_000;
  * server info still loading) a pass sends nothing and looks again later. Reads that
  * failed for another reason (a 4xx, a 500) are left to their own Retry.
  *
+ * The reads are the queries on the shared retry rule, or on one that narrows it
+ * (`narrowSharedRetry`), and the reads handed over with {@link recoverTransientRead}.
+ *
  * @param queryClient - The app's query client.
  * @returns Stop, for unmount.
  */
@@ -36,33 +88,45 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
   let running = false;
   let stopped = false;
 
-  // Only reads on the shared retry rule: a panel that sets its own `retry` (e.g. a
-  // polled read with retries off) keeps its own schedule. Read from the panels'
-  // observers, since a pass's own fetch replaces the query's options.
+  // Only reads on the shared retry rule, or a rule that narrows it: a panel that
+  // sets its own `retry` (e.g. a polled read with retries off) keeps its own
+  // schedule. Read from the panels' observers, since a pass's own fetch replaces
+  // the query's options.
   const gaveUp = (query: Query): boolean =>
     cache.get(query.queryHash) === query &&
     query.isActive() &&
-    query.observers.some((observer) => observer.options.retry === shouldRetryQuery) &&
+    query.observers.some((observer) => followsSharedRetry(observer.options.retry)) &&
     query.state.status === "error" &&
     query.state.fetchStatus !== "fetching" &&
     isTransientRequestError(query.state.error);
-  // Oldest failure first: a read that just failed again goes to the back, so one
-  // route that stays down can't hold back reads whose servers are back.
-  const failedReads = (): Query[] =>
-    cache
-      .findAll({ predicate: gaveUp })
-      .sort((a, b) => a.state.errorUpdatedAt - b.state.errorUpdatedAt);
 
-  // When each read may be sent again.
+  // When each query may be sent again.
   const readyAt = new WeakMap<Query, number>();
   // Each read waits its own backoff from its own failure, or its hint when longer.
   const noteFailure = (query: Query, error: unknown): void => {
-    const hinted = error instanceof ApiError && error.retryAfterMs !== null;
-    const hintMs = hinted ? queryRetryDelay(QUERY_READ_BUDGET_RETRIES, error) : 0;
-    const backoffMs = queryRetryDelay(QUERY_READ_BUDGET_RETRIES, null);
-    readyAt.set(query, Date.now() + Math.max(backoffMs, hintMs));
+    readyAt.set(query, Date.now() + failureWaitMs(error));
   };
-  const isReady = (query: Query): boolean => (readyAt.get(query) ?? 0) <= Date.now();
+  const queryRead = (query: Query): FailedRead => ({
+    failedAt: query.state.errorUpdatedAt,
+    readyAt: readyAt.get(query) ?? 0,
+    stillFailed: () => gaveUp(query),
+    // The failed fetch's own meta: a list whose next page failed reads that page
+    // again, one request, rather than every page it has.
+    reread: () =>
+      query.fetch(
+        { ...query.options, queryKey: query.queryKey, retry: false },
+        { meta: query.state.fetchMeta ?? undefined },
+      ),
+    failedAgain: (error) => {
+      if (isTransientRequestError(error)) noteFailure(query, error);
+    },
+  });
+  // Oldest failure first: a read that just failed again goes to the back, so one
+  // route that stays down can't hold back reads whose servers are back.
+  const failedReads = (): FailedRead[] =>
+    [...cache.findAll({ predicate: gaveUp }).map(queryRead), ...registeredReads].sort(
+      (a, b) => a.failedAt - b.failedAt,
+    );
 
   // `paced`: the last pass was cut short (a read failed again, the flag is off, the
   // page is rate limited), so the next waits a whole backoff, keeping it to one
@@ -71,7 +135,7 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
     if (stopped || running || timer !== undefined) return;
     const reads = failedReads();
     if (reads.length === 0) return;
-    const firstReady = Math.min(...reads.map((query) => readyAt.get(query) ?? 0));
+    const firstReady = Math.min(...reads.map((read) => read.readyAt));
     const floorMs = paced ? queryRetryDelay(QUERY_READ_BUDGET_RETRIES, null) : rateLimitWaitMs();
     const wait = Math.max(floorMs, firstReady - Date.now(), MIN_PASS_GAP_MS);
     timer = setTimeout(() => {
@@ -89,7 +153,7 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
       running = true;
       paced = false;
       try {
-        for (const query of failedReads()) {
+        for (const read of failedReads()) {
           // Turned off, unmounted or rate limited while an earlier read was re-read:
           // send no more this pass.
           if (stopped || !transientReadRetriesEnabled() || rateLimitWaitMs() > 0) {
@@ -98,19 +162,14 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
           }
           // While an earlier read was re-read, this one may have recovered or left;
           // or its Retry-After hasn't passed yet.
-          if (!gaveUp(query) || !isReady(query)) continue;
+          if (!read.stillFailed() || read.readyAt > Date.now()) continue;
           try {
             // Sequential by design: stop at the first read that fails again.
             // eslint-disable-next-line no-await-in-loop
-            await queryClient.fetchQuery({
-              ...query.options,
-              queryKey: query.queryKey,
-              retry: false,
-              staleTime: 0,
-            });
+            await read.reread();
           } catch (error) {
             // Any failure ends the pass; only a transient one keeps the read in recovery.
-            if (isTransientRequestError(error)) noteFailure(query, error);
+            read.failedAgain(error);
             paced = true;
             break;
           }
@@ -128,9 +187,12 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
     noteFailure(event.query, event.query.state.error);
     schedule(false);
   });
+  const onRegistered = (): void => schedule(false);
+  registrationListeners.add(onRegistered);
   return () => {
     stopped = true;
     clearTimeout(timer);
     unsubscribe();
+    registrationListeners.delete(onRegistered);
   };
 }

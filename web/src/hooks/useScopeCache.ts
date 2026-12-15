@@ -16,6 +16,7 @@ import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
 import { isStaleCursorError } from "@/lib/staleCursor";
 import { ApiError } from "@/lib/sessionsApi";
 import { rateLimitRefusalCount, registerRateLimitRecovery } from "@/lib/throttleWindow";
+import { recoverTransientRead } from "@/lib/transientReadRecovery";
 import {
   fetchConversationsPage,
   retryListFetch,
@@ -218,6 +219,12 @@ export function useScopeCache(
       return rateLimitRefusalCount() > refusalsBefore;
     });
   }, [pageRateLimited, fetchNextPage]);
+  // One that gave up on another transient failure (a gateway's 502) is re-read by
+  // the transient-read recovery pass, with the queries, once the server answers.
+  useEffect(() => {
+    if (pageError === null || pageRateLimited) return undefined;
+    return recoverTransientRead(pageError, fetchNextPage);
+  }, [pageError, pageRateLimited, fetchNextPage]);
   const { isError: pageFailed, reset: resetPage } = pagination;
   const refetch = useCallback(() => {
     if (!enabled) return Promise.resolve();

@@ -78,7 +78,7 @@ import {
 } from "@/shell/sidebarNav";
 import { ApiError, apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
 import { isStaleCursorError, useRestartOnStaleCursor } from "@/lib/staleCursor";
-import { isRetryableRequestError } from "@/lib/queryRetry";
+import { narrowSharedRetry } from "@/lib/queryRetry";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
 import {
   createProject as apiCreateProject,
@@ -192,18 +192,13 @@ function isAbortTimeout(error: unknown): boolean {
 }
 
 /**
- * Retry policy for session-list fetches: up to 3 retries, and only for failures
- * a retry can fix. A client-side search timeout and a stale cursor are
- * terminal, and so is a 4xx the same request would hit again.
+ * Retry policy for session-list fetches: the shared read rule (`shouldRetryQuery`),
+ * except that a client-side search timeout and a stale cursor are terminal. A list
+ * read that gave up on a transient failure is re-read by the recovery pass.
  */
-export function retryListFetch(failureCount: number, error: unknown): boolean {
-  return (
-    failureCount < 3 &&
-    !isAbortTimeout(error) &&
-    !isStaleCursorError(error) &&
-    isRetryableRequestError(error)
-  );
-}
+export const retryListFetch = narrowSharedRetry(
+  (error) => isAbortTimeout(error) || isStaleCursorError(error),
+);
 
 /**
  * Query key for the archived-project-names scan (see `useArchivedProjectNames`).
