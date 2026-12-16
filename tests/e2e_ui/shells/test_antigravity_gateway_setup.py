@@ -672,6 +672,19 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
                                         ]
                                     )
                     discovered["service_errors"] = errors[-60:]
+                    # TEMP DIAG: keep every log under data/, redacted, for this attempt.
+                    for log in (tmp_path / "data").rglob("*"):
+                        if not log.is_file() or log.suffix not in {".log", ".jsonl", ".txt"}:
+                            continue
+                        with contextlib.suppress(OSError):
+                            target = diagnostics / "logs" / log.relative_to(tmp_path / "data")
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_text(
+                                redact_log_text(
+                                    log.read_bytes()[-400_000:].decode(errors="replace"),
+                                    include_whitespace_credentials=True,
+                                )
+                            )
                     (diagnostics / "relay-discovery.json").write_text(
                         json.dumps(discovered, indent=2)
                     )
